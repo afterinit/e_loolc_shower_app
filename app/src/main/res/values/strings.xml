@@ -16,8 +16,6 @@
     <string name="renewing_code">正在刷新洗澡码…</string>
     <string name="renew_code">刷新洗澡码</string>
     <string name="retry_code">重试获取洗澡码</string>
-    <string name="authorization_required">浴室会话需要重新授权。点右上角的刷新图标继续。</string>
-    <string name="reauthorize">重新授权浴室</string>
     <string name="login_session_notice">登录浴室可能使 e民大退出登录。</string>
     <string name="current_code">当前洗澡码</string>
     <string name="generated_at">生成时间  %1$s</string>

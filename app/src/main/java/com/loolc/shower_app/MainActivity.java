@@ -33,7 +33,7 @@ import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** 登录后直接显示洗澡码，并在打开时重新读取有效状态。 */
+/** 登录后直接显示洗澡码，并在打开时自动读取或重新授权获取有效状态。 */
 public final class MainActivity extends AppCompatActivity {
     private static final ExecutorService REQUESTS = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -53,14 +53,13 @@ public final class MainActivity extends AppCompatActivity {
     private BathCode displayedCode;
     private ThemeReveal themeReveal;
     private boolean foreground, codeRevealed;
-    private boolean authorizationRequired;
     private boolean light, signedIn, busy, startedBefore, retryRenew, statusIsError;
 
     enum CodeRequest {
-        RESTORE, READ, REFRESH, SIGN_IN, REAUTHORIZE;
+        RESTORE, READ, REFRESH, SIGN_IN;
 
-        boolean allowsCampusLogin() {
-            return this == SIGN_IN || this == REAUTHORIZE;
+        boolean renewsCode(boolean hasDisplayedCode, boolean retryRenew) {
+            return this == REFRESH && (hasDisplayedCode || retryRenew);
         }
     }
 
@@ -115,10 +114,7 @@ public final class MainActivity extends AppCompatActivity {
         signIn.setOnClickListener(view -> signIn());
         signOut.setOnClickListener(view -> confirmSignOut());
         codeVisibility.setOnClickListener(view -> toggleCodeVisibility());
-        codeAction.setOnClickListener(view -> {
-            if (authorizationRequired) confirmReauthorization();
-            else loadCode(CodeRequest.REFRESH, null);
-        });
+        codeAction.setOnClickListener(view -> loadCode(CodeRequest.REFRESH, null));
         password.setOnEditorActionListener((view, action, event) -> {
             if (action != EditorInfo.IME_ACTION_DONE) return false;
             signIn();
@@ -163,35 +159,28 @@ public final class MainActivity extends AppCompatActivity {
 
     private void loadCode(CodeRequest request, CredentialVault.Session entered) {
         if (busy) return;
-        boolean renew = (request == CodeRequest.REFRESH || request == CodeRequest.REAUTHORIZE)
-                && (displayedCode != null || retryRenew);
+        boolean renew = request.renewsCode(displayedCode != null, retryRenew);
         int codeMessage = renew ? R.string.renewing_code : R.string.loading_code;
-        int loadingMessage = request.allowsCampusLogin() ? R.string.signing_in : codeMessage;
+        int loadingMessage = request == CodeRequest.SIGN_IN ? R.string.signing_in : codeMessage;
         setBusy(loadingMessage);
         REQUESTS.execute(() -> {
             if (request == CodeRequest.RESTORE) session = vault.load();
             CredentialVault.Session identity = entered != null ? entered : session;
             if (identity == null) {
-                finishRequest(null, false, false, null, null, false, false);
+                finishRequest(null, false, false, null, null, false);
                 return;
             }
-            if (session != null) showSignedInWhileLoading(loadingMessage);
+            if (session != null) {
+                showSignedInWhileLoading(identity.hasUsableToken() ? loadingMessage : R.string.signing_in);
+            }
 
             BathCode code = null;
             String error = null;
             try {
-                BathClient client = new BathClient();
-                if (request.allowsCampusLogin()) {
-                    authorizeBathSession(client, identity, codeMessage);
-                } else if (!identity.hasUsableToken()) {
-                    throw new BathClient.SessionExpired();
-                }
-                code = client.readCode(session.token, renew);
+                code = fetchCodeWithAutoReauthorization(request, identity, renew, codeMessage);
             } catch (BathClient.SessionExpired expired) {
-                if (session != null && !session.token.isEmpty()) {
-                    session = session.withToken("");
-                    sessionSaved = vault.save(session);
-                }
+                clearSessionToken();
+                error = expired.getMessage();
             } catch (BathClient.SignInRequired rejected) {
                 vault.clear();
                 session = null;
@@ -204,9 +193,30 @@ public final class MainActivity extends AppCompatActivity {
                 Log.w("Shower", "浴室请求异常类型 " + exception.getClass().getSimpleName());
                 error = getString(R.string.unknown_error);
             }
-            boolean needsAuthorization = session != null && !session.hasUsableToken();
-            finishRequest(code, session != null, sessionSaved, error, identity.account, renew, needsAuthorization);
+            finishRequest(code, session != null, sessionSaved, error, identity.account, renew);
         });
+    }
+
+    private BathCode fetchCodeWithAutoReauthorization(CodeRequest request, CredentialVault.Session identity,
+                                                      boolean renew, int codeMessage) throws Exception {
+        if (request != CodeRequest.SIGN_IN && identity.hasUsableToken()) {
+            try {
+                return new BathClient().readCode(session.token, renew);
+            } catch (BathClient.SessionExpired expired) {
+                clearSessionToken();
+                if (session != null) showSignedInWhileLoading(R.string.signing_in);
+            }
+        }
+        BathClient client = new BathClient();
+        authorizeBathSession(client, identity, codeMessage);
+        return client.readCode(session.token, renew);
+    }
+
+    private void clearSessionToken() {
+        if (session != null && !session.token.isEmpty()) {
+            session = session.withToken("");
+            sessionSaved = vault.save(session);
+        }
     }
 
     private void authorizeBathSession(BathClient client, CredentialVault.Session identity, int codeMessage) throws Exception {
@@ -243,27 +253,21 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void finishRequest(BathCode code, boolean authenticated, boolean remembered,
-                               String error, String accountId, boolean renew, boolean needsAuthorization) {
+                               String error, String accountId, boolean renew) {
         ui.post(() -> {
             if (isFinishing() || isDestroyed()) return;
             busy = false;
             retryRenew = renew;
-            authorizationRequired = needsAuthorization;
             progressRow.setVisibility(View.GONE);
             renderSignInState(authenticated);
             if (!authenticated && accountId != null) account.setText(accountId);
             String notice = error;
-            if (needsAuthorization) {
-                String loginNotice = getString(R.string.authorization_required);
-                notice = notice == null ? loginNotice : notice + "\n" + loginNotice;
-            }
             if (authenticated && !remembered) {
                 String storageNotice = getString(R.string.session_not_saved);
                 notice = notice == null ? storageNotice : notice + "\n" + storageNotice;
             }
             setStatus(notice, error != null);
-            int action = needsAuthorization ? R.string.reauthorize
-                    : code != null ? R.string.renew_code : R.string.retry_code;
+            int action = code != null ? R.string.renew_code : R.string.retry_code;
             codeAction.setContentDescription(getString(action));
             codeAction.setTooltipText(getString(action));
             if (code != null) showCode(code);
@@ -322,10 +326,6 @@ public final class MainActivity extends AppCompatActivity {
 
     private void expireDisplayedCode() {
         clearCode();
-        if (authorizationRequired) {
-            setStatus(getString(R.string.authorization_required), false);
-            return;
-        }
         setStatus(getString(R.string.code_expired), false);
         codeAction.setContentDescription(getString(R.string.renew_code));
         codeAction.setTooltipText(getString(R.string.renew_code));
@@ -341,16 +341,6 @@ public final class MainActivity extends AppCompatActivity {
         codePanel.setVisibility(View.GONE);
     }
 
-    private void confirmReauthorization() {
-        if (busy) return;
-        confirmation()
-                .setTitle(R.string.reauthorize)
-                .setMessage(R.string.login_session_notice)
-                .setNegativeButton(R.string.cancel, null)
-                .setPositiveButton(R.string.reauthorize, (dialog, which) -> loadCode(CodeRequest.REAUTHORIZE, null))
-                .show();
-    }
-
     private void confirmSignOut() {
         if (busy) return;
         confirmation()
@@ -362,10 +352,9 @@ public final class MainActivity extends AppCompatActivity {
                         if (vault.clear()) {
                             session = null;
                             sessionSaved = true;
-                            finishRequest(null, false, true, null, "", false, false);
+                            finishRequest(null, false, true, null, "", false);
                         } else {
-                            finishRequest(null, true, false, getString(R.string.sign_out_failed), null, false,
-                                    session != null && !session.hasUsableToken());
+                            finishRequest(null, true, false, getString(R.string.sign_out_failed), null, false);
                         }
                     });
                 }).show();
